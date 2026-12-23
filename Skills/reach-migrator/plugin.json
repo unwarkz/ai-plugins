@@ -1,0 +1,16 @@
+{
+  "name": "reach-migrator",
+  "displayName": "Reach Migrator",
+  "version": "1.0.0",
+  "description": "Inspect and convert encrypted Reach (.reachbackup) backups, MobaXterm (.mxtsessions), and OpenSSH config files with zero external dependencies.",
+  "author": {
+    "name": "unwarkz",
+    "url": "https://github.com/unwarkz"
+  },
+  "repository": "https://github.com/unwarkz/ai-plugins",
+  "suggestedPrompts": [
+    "Inspect my .reachbackup file and summarize folders and sessions",
+    "Migrate my MobaXterm .mxtsessions file into my Reach backup",
+    "Export SSH sessions from my .reachbackup to OpenSSH config"
+  ]
+}
