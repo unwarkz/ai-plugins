@@ -35,12 +35,14 @@ Add `--json` for machine-readable output.
 node scripts/reach-migrator.mjs import-mxt \
   --backup "/path/to/reach-backup.reachbackup" \
   --mxt "/path/to/shared_sessions.mxtsessions" \
+  --passwords "/path/to/MobaXterm Stored Passwords.txt" \
   --out "/path/to/reach-backup-migrated.reachbackup" \
   --password "<export-password>" \
   --profile-dir "C:/Users/<user>"
 ```
 
 Optional flags:
+- `--passwords <file>` — MobaXterm plaintext passwords export (`MobaXterm Stored Passwords.txt`, lines like `user@host = pass` or `ssh2245:user@host = pass`). Matches credentials to sessions (and SSH jump hosts), populates `auth_method.password` inside the encrypted Reach vault, and **recovers missing usernames** for sessions that have an empty username field in `.mxtsessions`.
 - `--encoding auto|utf-8|windows-1251` — defaults to `auto` (tries strict UTF-8, falls back to `windows-1251`, which MobaXterm commonly uses on Cyrillic Windows systems).
 - `--exclude-folders old,temp` — comma-separated folder prefixes to skip.
 - `--default-user root` — fallback username for SSH/RDP entries that have no username in MobaXterm.
@@ -59,7 +61,7 @@ node scripts/reach-migrator.mjs export-mxt \
   --encoding utf-8
 ```
 
-Use `--encoding windows-1251` if targeting legacy MobaXterm builds on Cyrillic Windows.
+Pass `--passwords-out "/path/to/passwords.txt"` to also export saved passwords in MobaXterm Stored Passwords format (omitted by default). Use `--encoding windows-1251` if targeting legacy MobaXterm builds on Cyrillic Windows.
 
 ### 4. Export Reach SSH sessions to OpenSSH `config`
 

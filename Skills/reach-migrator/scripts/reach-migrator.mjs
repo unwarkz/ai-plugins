@@ -202,6 +202,156 @@ function encodeWin1251(str) {
   return Buffer.from(bytes);
 }
 
+// ==================== MOBAXTERM PASSWORDS PARSER ====================
+
+const PROTO_DEFAULT_PORT = { ssh: 22, rdp: 3389, vnc: 5900 };
+
+/**
+ * Parse MobaXterm's "MobaXterm Stored Passwords.txt" format:
+ *   user@host = password
+ *   ssh2245:user@host = password
+ *   rdp:DOMAIN\user@host = password
+ *   rdp3390:user@host = password
+ */
+export function parseMxtPasswordsBuffer(buf, encoding = 'auto') {
+  const { text, encoding: detectedEncoding } = decodeMxtBuffer(buf, encoding);
+  const lines = text.split(/\r?\n/);
+  const entries = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    if (line.startsWith('[') && line.endsWith(']')) continue;
+
+    // Prefer " = " separator so passwords containing "=" stay intact; fallback to first "="
+    let sepIdx = line.indexOf(' = ');
+    let sepLen = 3;
+    if (sepIdx === -1) {
+      sepIdx = line.indexOf('=');
+      sepLen = 1;
+    }
+    if (sepIdx <= 0) continue;
+
+    const lhs = line.slice(0, sepIdx).trim();
+    const password = sepLen === 3 ? line.slice(sepIdx + 3) : line.slice(sepIdx + 1).trim();
+    if (!lhs) continue;
+
+    let proto = null;
+    let port = null;
+    let rest = lhs;
+
+    // Optional protocol(+port) prefix: "ssh2245:...", "rdp:...", "vnc5901:..."
+    const protoMatch = rest.match(/^([a-zA-Z]+)(\d*):(.*)$/);
+    if (protoMatch) {
+      proto = protoMatch[1].toLowerCase();
+      port = protoMatch[2] ? parseInt(protoMatch[2], 10) : null;
+      rest = protoMatch[3].trim();
+    }
+
+    const atIdx = rest.lastIndexOf('@');
+    if (atIdx === -1) continue;
+    const rawUser = rest.slice(0, atIdx).trim();
+    const host = rest.slice(atIdx + 1).trim();
+    if (!host) continue;
+
+    let domain = null;
+    let username = rawUser;
+    if (rawUser.includes('\\')) {
+      const bs = rawUser.indexOf('\\');
+      domain = rawUser.slice(0, bs).trim() || null;
+      username = rawUser.slice(bs + 1).trim();
+    }
+
+    entries.push({
+      proto,
+      port,
+      host,
+      hostLower: host.toLowerCase(),
+      rawUser,
+      domain,
+      username,
+      password,
+    });
+  }
+
+  return { detectedEncoding, entries };
+}
+
+function matchPasswordEntry(entries, { kind, host, port, username, domain }) {
+  if (!entries || entries.length === 0 || !host) return null;
+  const hostLower = host.toLowerCase();
+  const candidates = entries.filter((e) => e.hostLower === hostLower);
+  if (candidates.length === 0) return null;
+
+  const isDefaultPort = PROTO_DEFAULT_PORT[kind] === port;
+  const portMatches = (e) => {
+    if (e.port !== null) return e.port === port;
+    return isDefaultPort;
+  };
+  const protoMatches = (e) => e.proto === null || e.proto === kind;
+  const userMatches = (e) => {
+    if (!username) return true;
+    if (e.username.toLowerCase() !== username.toLowerCase()) return false;
+    if (domain && e.domain) return e.domain.toLowerCase() === domain.toLowerCase();
+    return true;
+  };
+
+  // Score candidates: exact proto + exact port + user > proto + default port > generic
+  let best = null;
+  let bestScore = -1;
+  for (const e of candidates) {
+    if (!protoMatches(e)) continue;
+    if (!portMatches(e)) continue;
+    if (!userMatches(e)) continue;
+
+    let score = 0;
+    if (e.proto === kind) score += 4;
+    if (e.port !== null && e.port === port) score += 4;
+    else if (e.port === null && isDefaultPort) score += 2;
+    if (username && e.username.toLowerCase() === username.toLowerCase()) score += 4;
+    if (domain && e.domain && e.domain.toLowerCase() === domain.toLowerCase()) score += 2;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = e;
+    }
+  }
+  return best;
+}
+
+export function formatMxtPasswords(sessions) {
+  const lines = [];
+  const seen = new Set();
+  for (const s of sessions) {
+    const kind = s.kind || 'ssh';
+    const pw = s.auth_method?.type === 'Password' ? s.auth_method.password : null;
+    if (pw && s.host && s.username) {
+      const userPart = kind === 'rdp' && s.domain ? `${s.domain}\\${s.username}` : s.username;
+      const isDefault = PROTO_DEFAULT_PORT[kind] === s.port;
+      const prefix = !isDefault && s.port ? `${kind}${s.port}:` : (kind !== 'ssh' ? `${kind}:` : '');
+      const key = `${prefix}${userPart}@${s.host}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        lines.push(`${key} = ${pw}`);
+      }
+    }
+    if (Array.isArray(s.jump_chain)) {
+      for (const j of s.jump_chain) {
+        const jpw = j.auth_method?.type === 'Password' ? j.auth_method.password : null;
+        if (jpw && j.host && j.username) {
+          const prefix = j.port && j.port !== 22 ? `ssh${j.port}:` : '';
+          const key = `${prefix}${j.username}@${j.host}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            lines.push(`${key} = ${jpw}`);
+          }
+        }
+      }
+    }
+  }
+  return lines.join('\r\n') + (lines.length ? '\r\n' : '');
+}
+
 // ==================== MOBAXTERM PARSER & EXPORTER ====================
 
 function applyKeyMapping(rawPath, profileDir, keyMaps) {
@@ -565,6 +715,67 @@ export function cmdImportMxt(opts) {
   }
 
   const parsed = parseMobaXtermBuffer(fs.readFileSync(mxt), opts);
+  const pwData = opts.passwords
+    ? parseMxtPasswordsBuffer(fs.readFileSync(opts.passwords), opts.encoding || 'auto')
+    : null;
+  const pwEntries = pwData ? pwData.entries : [];
+  let matchedPasswords = 0;
+  let recoveredUsernames = 0;
+
+  // Apply stored passwords & recover missing usernames before encrypting into vault
+  if (pwEntries.length > 0) {
+    for (const { session } of parsed.entries) {
+      const kind = session.kind || 'ssh';
+      if (kind === 'wsl') continue;
+
+      const hadUser = Boolean(session.username);
+      const match = matchPasswordEntry(pwEntries, {
+        kind,
+        host: session.host,
+        port: session.port,
+        username: session.username,
+        domain: session.domain || null,
+      });
+
+      if (match) {
+        if (!hadUser && match.username) {
+          session.username = match.username;
+          if (kind === 'rdp' && !session.domain && match.domain) {
+            session.domain = match.domain;
+          }
+          recoveredUsernames++;
+        }
+        if (session.auth_method?.type === 'Password' && match.password) {
+          session.auth_method.password = match.password;
+          matchedPasswords++;
+        }
+      }
+
+      if (Array.isArray(session.jump_chain)) {
+        for (const hop of session.jump_chain) {
+          const hopHadUser = Boolean(hop.username);
+          const hopMatch = matchPasswordEntry(pwEntries, {
+            kind: 'ssh',
+            host: hop.host,
+            port: hop.port,
+            username: hop.username,
+            domain: null,
+          });
+          if (hopMatch) {
+            if (!hopHadUser && hopMatch.username) {
+              hop.username = hopMatch.username;
+              recoveredUsernames++;
+            }
+            if (hop.auth_method?.type === 'Password' && hopMatch.password) {
+              hop.auth_method.password = hopMatch.password;
+              matchedPasswords++;
+            }
+          }
+        }
+      }
+    }
+  }
+
   const now = Math.floor(Date.now() / 1000);
   let addedFolders = 0;
 
@@ -642,6 +853,8 @@ export function cmdImportMxt(opts) {
     addedFolders,
     totalSessions: verified.sessions.length,
     addedByKind,
+    matchedPasswords,
+    recoveredUsernames,
     skipped: parsed.skipped,
   };
 
@@ -649,6 +862,9 @@ export function cmdImportMxt(opts) {
   console.log(`Detected MXT encoding: ${parsed.detectedEncoding}`);
   console.log(`Folders: ${result.totalFolders} total (+${addedFolders})`);
   console.log(`Sessions: ${result.totalSessions} total`, addedByKind);
+  if (pwEntries.length > 0) {
+    console.log(`Credentials matched: ${matchedPasswords} password(s), ${recoveredUsernames} username(s) recovered`);
+  }
   if (parsed.skipped.length > 0) {
     console.log(`Skipped (${parsed.skipped.length}):`);
     for (const sk of parsed.skipped) console.log(`  - [${sk.folder || 'root'}] ${sk.name} (${sk.reason})`);
@@ -656,7 +872,7 @@ export function cmdImportMxt(opts) {
   return result;
 }
 
-export function cmdExportMxt({ backup, out, password, encoding = 'utf-8' }) {
+export function cmdExportMxt({ backup, out, password, encoding = 'utf-8', passwordsOut }) {
   const { folders, sessions } = readReachState(backup, password);
   const content = formatMobaXterm(folders, sessions);
   const buf = encoding === 'windows-1251' || encoding === 'cp1251'
@@ -664,7 +880,17 @@ export function cmdExportMxt({ backup, out, password, encoding = 'utf-8' }) {
     : Buffer.from(content, 'utf8');
   fs.writeFileSync(out, buf);
   console.log(`Exported ${sessions.length} sessions in ${folders.length} folders to ${out} (${encoding})`);
-  return { sessionsCount: sessions.length, foldersCount: folders.length, output: out };
+  let exportedPasswords = 0;
+  if (passwordsOut) {
+    const pwText = formatMxtPasswords(sessions);
+    exportedPasswords = pwText.trim() ? pwText.trim().split(/\r?\n/).length : 0;
+    const pwBuf = encoding === 'windows-1251' || encoding === 'cp1251'
+      ? encodeWin1251(pwText)
+      : Buffer.from(pwText, 'utf8');
+    fs.writeFileSync(passwordsOut, pwBuf);
+    console.log(`Exported ${exportedPasswords} stored password(s) to ${passwordsOut}`);
+  }
+  return { sessionsCount: sessions.length, foldersCount: folders.length, exportedPasswords, output: out };
 }
 
 export function cmdExportSshConfig({ backup, out, password }) {
@@ -687,6 +913,8 @@ function parseArgs(argv) {
     else if (a === '--force') flags.force = true;
     else if (a === '--backup') flags.backup = argv[++i];
     else if (a === '--mxt') flags.mxt = argv[++i];
+    else if (a === '--passwords') flags.passwords = argv[++i];
+    else if (a === '--passwords-out') flags.passwordsOut = argv[++i];
     else if (a === '--out') flags.out = argv[++i];
     else if (a === '--password') flags.password = argv[++i];
     else if (a === '--encoding') flags.encoding = argv[++i];
@@ -712,12 +940,13 @@ function printUsage() {
 Usage:
   node reach-migrator.mjs inspect           --backup <file> --password <pass> [--json]
   node reach-migrator.mjs import-mxt        --backup <in> --mxt <file> --out <out> --password <pass>
+                                            [--passwords <MobaXterm Stored Passwords.txt>]
                                             [--encoding auto|utf-8|windows-1251]
                                             [--exclude-folders old,temp] [--default-user root]
                                             [--profile-dir C:/Users/me] [--key-map a.ppk=openssh/a]
                                             [--tag mobaxterm] [--force]
   node reach-migrator.mjs export-mxt        --backup <in> --out <file> --password <pass>
-                                            [--encoding utf-8|windows-1251]
+                                            [--passwords-out <file>] [--encoding utf-8|windows-1251]
   node reach-migrator.mjs export-ssh-config --backup <in> --out <file> --password <pass>`);
 }
 

@@ -84,7 +84,9 @@ const pass = 'test-pass-1234';
 const baseBackup = path.join(tmpDir, 'base.reachbackup');
 const migratedBackup = path.join(tmpDir, 'migrated.reachbackup');
 const mxtInput = path.join(tmpDir, 'sample.mxtsessions');
+const mxtPasswords = path.join(tmpDir, 'MobaXterm Stored Passwords.txt');
 const mxtExport = path.join(tmpDir, 'exported.mxtsessions');
+const mxtPasswordsExport = path.join(tmpDir, 'exported_passwords.txt');
 const sshConfigOut = path.join(tmpDir, 'ssh_config');
 
 try {
@@ -99,6 +101,8 @@ try {
     'SubRep=',
     'ImgNum=42',
     'app-srv=#109#0%10.0.0.10%2222%deploy%%-1%-1%%bastion.local%22%jumpuser%0%0%0%_ProfileDir_\\keys\\id.ppk%%-1%0%0%0%%1080%%0%0%1#MobaFont#0# #-1',
+    'no-user-ssh=#109#0%172.16.18.15%22%%%-1%-1%%%%%0%0%0%%%#MobaFont#0# #-1',
+    'custom-port-ssh=#109#0%pbx.example.kz%2245%%%-1%-1%%%%%0%0%0%%%#MobaFont#0# #-1',
     'vnc-box=#126#5%10.0.0.50%5901%%%0#MobaFont#0# #-1',
     '',
     '[Bookmarks_1]',
@@ -115,10 +119,20 @@ try {
   ].join('\r\n');
   fs.writeFileSync(mxtInput, encodeWin1251(mxtText));
 
-  // 1. import-mxt
+  // MobaXterm Stored Passwords.txt fixture (including custom port prefix, jump host, and "=" inside password)
+  const pwText = [
+    'unwar@172.16.18.15 = xgjfxjfxgj',
+    'ssh2245:unwar@pbx.example.kz = pass=with=equals',
+    'jumpuser@bastion.local = bastion-secret',
+    'rdp:CORP\\Администратор@10.0.0.20 = rdp-secret',
+  ].join('\r\n');
+  fs.writeFileSync(mxtPasswords, encodeWin1251(pwText));
+
+  // 1. import-mxt (with --passwords)
   const imp = cmdImportMxt({
     backup: baseBackup,
     mxt: mxtInput,
+    passwords: mxtPasswords,
     out: migratedBackup,
     password: pass,
     profileDir: 'C:/Users/tester',
@@ -128,7 +142,9 @@ try {
   });
   assert.equal(imp.detectedEncoding, 'windows-1251');
   assert.equal(imp.addedFolders, 2); // work, work\prod
-  assert.equal(imp.totalSessions, 4); // ssh, vnc, rdp, wsl
+  assert.equal(imp.totalSessions, 6); // 3 ssh, vnc, rdp, wsl
+  assert.equal(imp.matchedPasswords, 4); // no-user-ssh, custom-port-ssh, jumpuser@bastion, win-dc
+  assert.equal(imp.recoveredUsernames, 2); // no-user-ssh, custom-port-ssh
   assert.equal(imp.skipped.length, 2); // old-telnet + archived/skip-me
 
   // Verify decoded payloads
@@ -138,11 +154,21 @@ try {
   assert.equal(ssh.auth_method.path, 'C:/Users/tester/keys/openssh/id_ed25519');
   assert.equal(ssh.jump_chain[0].host, 'bastion.local');
   assert.equal(ssh.jump_chain[0].username, 'jumpuser');
+  assert.equal(ssh.jump_chain[0].auth_method.password, 'bastion-secret');
+
+  const noUserSsh = state.sessions.find((s) => s.name === 'no-user-ssh');
+  assert.equal(noUserSsh.username, 'unwar');
+  assert.equal(noUserSsh.auth_method.password, 'xgjfxjfxgj');
+
+  const customPortSsh = state.sessions.find((s) => s.name === 'custom-port-ssh');
+  assert.equal(customPortSsh.username, 'unwar');
+  assert.equal(customPortSsh.auth_method.password, 'pass=with=equals');
 
   const rdp = state.sessions.find((s) => s.name === 'win-dc');
   assert.equal(rdp.kind, 'rdp');
   assert.equal(rdp.domain, 'CORP');
   assert.equal(rdp.username, 'Администратор');
+  assert.equal(rdp.auth_method.password, 'rdp-secret');
 
   const vnc = state.sessions.find((s) => s.name === 'vnc-box');
   assert.equal(vnc.kind, 'vnc');
@@ -154,20 +180,30 @@ try {
 
   // 2. inspect
   const summary = cmdInspect({ backup: migratedBackup, password: pass, json: false });
-  assert.equal(summary.sessionsCount, 4);
+  assert.equal(summary.sessionsCount, 6);
   assert.equal(summary.foldersCount, 2);
 
-  // 3. export-mxt
-  const exp = cmdExportMxt({ backup: migratedBackup, out: mxtExport, password: pass, encoding: 'utf-8' });
-  assert.equal(exp.sessionsCount, 4);
+  // 3. export-mxt (with --passwords-out)
+  const exp = cmdExportMxt({
+    backup: migratedBackup,
+    out: mxtExport,
+    passwordsOut: mxtPasswordsExport,
+    password: pass,
+    encoding: 'utf-8',
+  });
+  assert.equal(exp.sessionsCount, 6);
+  assert.equal(exp.exportedPasswords, 4);
   const expText = fs.readFileSync(mxtExport, 'utf8');
   assert.match(expText, /SubRep=work\\prod/);
   assert.match(expText, /CORP\\Администратор/);
   assert.match(expText, /bastion\.local%22%jumpuser/);
+  const expPwText = fs.readFileSync(mxtPasswordsExport, 'utf8');
+  assert.match(expPwText, /unwar@172\.16\.18\.15 = xgjfxjfxgj/);
+  assert.match(expPwText, /ssh2245:unwar@pbx\.example\.kz = pass=with=equals/);
 
   // 4. export-ssh-config
   const sshExp = cmdExportSshConfig({ backup: migratedBackup, out: sshConfigOut, password: pass });
-  assert.equal(sshExp.sshCount, 1);
+  assert.equal(sshExp.sshCount, 3);
   const sshCfg = fs.readFileSync(sshConfigOut, 'utf8');
   assert.match(sshCfg, /Host app-srv/);
   assert.match(sshCfg, /Port 2222/);

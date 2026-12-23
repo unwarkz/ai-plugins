@@ -80,3 +80,16 @@ win-box=#91#4%10.0.0.2%3389%CORP\Administrator%0%...#MobaFont...
 - Type codes: `0` = SSH, `1` = Telnet, `4` = RDP, `5` = VNC, `14` = WSL
 - SSH fields: `0`=host, `1`=port, `2`=username, `7`=jumpHost, `8`=jumpPort, `9`=jumpUser, `13`=privateKeyPath
 - RDP fields: `0`=host, `1`=port, `2`=username (may contain `DOMAIN\user`)
+
+## MobaXterm Stored Passwords Format (`MobaXterm Stored Passwords.txt`)
+
+Plaintext `key = value` lines (UTF-8 or Windows-1251):
+
+```text
+unwar@172.16.18.15 = secret1
+ssh2245:unwar@pbx.example.kz = secret2
+rdp:CORP\Administrator@10.0.0.20 = secret3
+```
+
+- Optional `<protocol>[<port>]:` prefix (`ssh2245:`, `rdp:`, `rdp3390:`, `vnc5901:`).
+- When a session in `.mxtsessions` has an empty username (`fields[2] == ""`), matching `(kind, host, port)` recovers both `username` (plus `domain` for RDP) and `auth_method.password`.
